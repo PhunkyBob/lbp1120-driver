@@ -45,6 +45,8 @@
 #define REG_LEFTSKIP  L"CaptLeftSkip"   /* DWORD pixels, default 0 (captsend --leftskip) */
 #define REG_POLARITY  L"CaptPolarity"   /* DWORD 0 = auto (palette), 1 = band bit 1 is WHITE (invert), 2 = band bit 1 is BLACK */
 #define REG_BANDORDER L"CaptBandOrder"  /* DWORD 0 = top-down bands (default), 1 = bottom-up      */
+#define REG_PACKETLIMIT L"CaptPacketLimit" /* DWORD bytes, max a0 c0 packet size, 4096..65500, default 16384 (capt.c: 65500) */
+#define REG_ENDMARKER   L"CaptEndMarker"   /* DWORD 1 = send the page's trailing 0x42 (default), 0 = capt.c (never sent) */
 
 void LbpTrace(const char *fmt, ...);
 

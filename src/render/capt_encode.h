@@ -36,6 +36,9 @@ const int ROWS_BY_BAND  = 104;   /* "cnt" per band: each band carries 105 lines 
  * line in capt.c, so this port refuses it instead of reproducing the garbage. */
 const int MAX_SOURCE_LINE_BYTES = 800;
 
+const int MAX_PACKET_SIZE      = 65500;  /* capt.c packet limit (also the hard limit for one band) */
+const int DEFAULT_PACKET_LIMIT = 16384;  /* see EncodeOptions::packetLimit                         */
+
 typedef std::vector<uint8_t> Bytes;
 
 /* A 1-bpp page raster in PBM polarity: bit = 1 means BLACK, MSB = leftmost pixel,
@@ -51,8 +54,18 @@ struct Raster {
 struct EncodeOptions {
     int  topskip;          /* rows skipped at the top    (capt.c -t, captsend --topskip,  default 0) */
     int  leftskip;         /* pixels skipped at the left (capt.c -l, captsend --leftskip, default 0; only leftskip/8 is used) */
-    bool endMarkerInSize;  /* NON-faithful captsend --end-marker: also send the trailing 0x42. Default false. */
-    EncodeOptions() : topskip(0), leftskip(0), endMarkerInSize(false) {}
+    /* Also send the page's trailing 0x42 (captsend --end-marker). capt.c writes it after the last
+     * band but leaves it out of the packet length, so it is never sent; capt-0.1's lbp810-test.c,
+     * whose canned stream looks captured from a real driver, counts it in the length (a0 c0 23 1d
+     * = 7459 bytes, 0x42 included). Default false here (byte-identical to captsend); the render
+     * plug-in turns it on (CaptEndMarker). */
+    bool endMarkerInSize;
+    /* Max "a0 c0" packet size. capt.c fills packets up to 65500 bytes, but the LBP-1120 raises its
+     * busy flag (a0 e0 byte[4] & 0x08) only when ~30 KB of its ~512 KB buffer are left: on hardware
+     * a 49594-byte packet sent at 481638 bytes buffered (not busy yet) overran it and the end of
+     * the page overwrote its top. A band larger than the limit still goes alone in its packet. */
+    int  packetLimit;
+    EncodeOptions() : topskip(0), leftskip(0), endMarkerInSize(false), packetLimit(DEFAULT_PACKET_LIMIT) {}
 };
 
 struct EncodeStats {

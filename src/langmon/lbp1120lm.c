@@ -49,8 +49,13 @@
 #define LM_NREPLY           2           /* at most 2 reads per command (6-byte header, then body)     */
 #define LM_CHUNK            4096        /* a0 c0 data is written in 4096-byte chunks                  */
 #define WAIT_MS             8           /* capt.c WAIT = 8000 us: after every command write and read  */
-#define WAIT_CHUNK_MS       16          /* 2*WAIT after each data chunk write and after the gate      */
-#define WAIT_PACKET_MS      40          /* 5*WAIT after each complete data packet                     */
+#define WAIT_CHUNK_MS       16          /* 2*WAIT before retrying a failed data chunk write            */
+/* Page data goes out with no pause between chunks or packets (capt.c sleeps 16 ms after each 4 KB
+ * chunk and 40 ms after each packet, for its O_NONBLOCK writes; WritePort blocks). Once the engine is
+ * warm, the LBP-1120 starts the sheet ~1.5 s into a page's data and needs the whole page within ~4 s:
+ * on hardware, every page after the first whose data took over ~4 s (84 KB/s with those pauses and
+ * 16 KB packets) raised a0 e0 byte[4] & 0x02 at ~4 s, and every later page of the job came out blank.
+ * Pages sent within 3.8 s never raised it. */
 #define GATE_POLL_MS        100         /* Ssleep(100000) between a0 e0 gate polls                    */
 #define PAPER_RETRY_MS      1000        /* Usleep(1000000) between paper checks                       */
 #define CANCEL_CHECK_MS     250         /* GetJob() rate limit while data flows                       */
@@ -111,6 +116,9 @@ typedef struct LMPORT {
     ULONGLONG        lastCancelCheck;
     HANDLE           hCapture;
     BYTE             pkt[LM_MAX_PACKET];
+    BYTE            *pageBuf;      /* packets of the page being received (a0 d0 .. a2 d0), see FeedPacket */
+    DWORD            pageBufLen, pageBufCap;
+    BOOL             holding;      /* a0 d0 received, a2 d0 not yet: packets go to pageBuf          */
     DWORD            pktHave;      /* bytes of the current packet received so far */
     DWORD            pktNeed;      /* its total length (valid once pktHave >= 4)   */
     BYTE             reply[LM_NREPLY][LM_REPLY_SIZE];
@@ -959,7 +967,6 @@ static BOOL Gate(LMPORT *p)
         if (!SendCommand2(p, 0xa0, 0xe0)) return FALSE;
     }
     if (shown) SetJobStatusText(p, NULL);
-    LmSleep(p, WAIT_CHUNK_MS);
     return TRUE;
 }
 
@@ -972,7 +979,7 @@ static BOOL SendChunk(LMPORT *p, const BYTE *pk, DWORD i, DWORD len, DWORD size)
         w = PortWrite(p, pk + i, len, &err);
         if (w == -1) LOG(p, "w: n=%d/%lu WritePort error %lu (i=%lu/%lu)", w, len, err, i, size);
         else         LOG(p, "w: n=%d/%lu  (i=%lu/%lu)", w, len, i, size);
-        LmSleep(p, WAIT_CHUNK_MS);
+        if (w == -1) LmSleep(p, WAIT_CHUNK_MS);
         if (w == -1 && c >= p->cfg.writeRetries)
             return JobFail(p, err ? err : ERROR_WRITE_FAULT, "Error while sending data, timeout.");
         c++;
@@ -1001,6 +1008,15 @@ static BOOL SendChunk(LMPORT *p, const BYTE *pk, DWORD i, DWORD len, DWORD size)
  * attention state before re-sending a page after a paper-out; then the page is re-opened with the
  * stream's own page-start sequence (a0 d0 + params | a0 e0 | a1 d0 | a0 e0 | a0 a0 | a1 a0),
  * before its data. */
+static BOOL RestartJob(LMPORT *p)
+{
+    static const BYTE a5e0[12] = { 0xa5, 0xe0, 0x0c, 0x00, 0xee, 0xdb, 0xea, 0xad, 0, 0, 0, 0 };
+    return SendCommand2(p, 0xa0, 0xa2) && SendCommand2(p, 0xa2, 0xe0) && SendCommand2(p, 0xa0, 0xe0) &&
+           SendCommand2(p, 0xa1, 0xa0) && SendCommand2(p, 0xa4, 0xe0) && SendCommand(p, a5e0, sizeof(a5e0)) &&
+           SendCommand2(p, 0xa0, 0xe0) && SendCommand2(p, 0xa0, 0xa0) && SendCommand2(p, 0xa1, 0xa0) &&
+           SendCommand2(p, 0xa0, 0xe0);
+}
+
 static BOOL PaperBeforeData(LMPORT *p)
 {
     p->engineNoPaper = FALSE;
@@ -1008,18 +1024,8 @@ static BOOL PaperBeforeData(LMPORT *p)
     if (!SendCommand2(p, 0xa1, 0xa0)) return FALSE;
     if (!WaitForPaper(p, "before page data")) return FALSE;
     if (p->paperWaited && p->engineNoPaper && p->pageParamsLen) {
-        static const BYTE a5e0[12] = { 0xa5, 0xe0, 0x0c, 0x00, 0xee, 0xdb, 0xea, 0xad, 0, 0, 0, 0 };
         LOG(p, "job dropped by the printer while out of paper: restarting it (a0 a2 | a2 e0 .. a5 e0) and re-opening the page (a0 d0 | a1 d0)");
-        if (!SendCommand2(p, 0xa0, 0xa2)) return FALSE;
-        if (!SendCommand2(p, 0xa2, 0xe0)) return FALSE;
-        if (!SendCommand2(p, 0xa0, 0xe0)) return FALSE;
-        if (!SendCommand2(p, 0xa1, 0xa0)) return FALSE;
-        if (!SendCommand2(p, 0xa4, 0xe0)) return FALSE;
-        if (!SendCommand(p, a5e0, sizeof(a5e0))) return FALSE;
-        if (!SendCommand2(p, 0xa0, 0xe0)) return FALSE;
-        if (!SendCommand2(p, 0xa0, 0xa0)) return FALSE;
-        if (!SendCommand2(p, 0xa1, 0xa0)) return FALSE;
-        if (!SendCommand2(p, 0xa0, 0xe0)) return FALSE;
+        if (!RestartJob(p)) return FALSE;
         if (!SendCommand(p, p->pageParams, p->pageParamsLen)) return FALSE;
         if (!SendCommand2(p, 0xa0, 0xe0)) return FALSE;
         if (!SendCommand2(p, 0xa1, 0xd0)) return FALSE;
@@ -1047,7 +1053,6 @@ static BOOL SendData(LMPORT *p)
     p->pageIndex++;
     p->lastOp[0] = 0xa0;
     p->lastOp[1] = 0xc0;
-    LmSleep(p, WAIT_PACKET_MS);
     if (Aborted(p)) return JobCancelled(p);
     return TRUE;
 }
@@ -1060,6 +1065,7 @@ static BOOL ProcessPacket(LMPORT *p)
     if (CancelRequested(p, FALSE)) return JobCancelled(p);
 
     if (a == 0xa0 && b == 0xc0) return SendData(p);
+
 
     if (!SendCommand(p, p->pkt, p->pktNeed)) return FALSE;
 
@@ -1092,6 +1098,45 @@ static BOOL ProcessPacket(LMPORT *p)
     return TRUE;
 }
 
+/* Each page (a0 d0 .. a2 d0) is held in memory until complete, then sent in one go. Once the engine
+ * is warm the LBP-1120 starts the sheet ~1.5 s into a page's data and needs the whole page within
+ * ~4 s (see WAIT_CHUNK_MS); on hardware a 2.84 s pause in the spooler's own data, mid-page, raised
+ * a0 e0 byte[4] & 0x02 and every later page of the job came out blank. Holding the page also means
+ * the printer never has a page open while the spooler is still rendering it. */
+#define LM_MAX_PAGE (32u * 1024 * 1024)
+static BOOL FeedPacket(LMPORT *p)
+{
+    BYTE a = p->pkt[0], b = p->pkt[1];
+    DWORD off, n;
+    if (a == 0xa0 && b == 0xd0) p->holding = TRUE;
+    if (!p->holding) return ProcessPacket(p);
+    if (p->pageBufLen + p->pktNeed > p->pageBufCap) {
+        DWORD cap = p->pageBufCap ? p->pageBufCap * 2 : 1024 * 1024;
+        BYTE *nb;
+        while (cap < p->pageBufLen + p->pktNeed) cap *= 2;
+        if (cap > LM_MAX_PAGE) return JobFail(p, ERROR_NOT_ENOUGH_MEMORY, "page larger than %u bytes", LM_MAX_PAGE);
+        nb = p->pageBuf ? (BYTE *)HeapReAlloc(GetProcessHeap(), 0, p->pageBuf, cap)
+                        : (BYTE *)HeapAlloc(GetProcessHeap(), 0, cap);
+        if (!nb) return JobFail(p, ERROR_NOT_ENOUGH_MEMORY, "cannot hold a %lu-byte page in memory", cap);
+        p->pageBuf = nb;
+        p->pageBufCap = cap;
+    }
+    CopyMemory(p->pageBuf + p->pageBufLen, p->pkt, p->pktNeed);
+    p->pageBufLen += p->pktNeed;
+    if (!(a == 0xa2 && b == 0xd0)) return TRUE;
+
+    p->holding = FALSE;
+    LOG(p, "page %lu complete in memory (%lu bytes): sending it", p->pagesDone + 1, p->pageBufLen);
+    for (off = 0; off < p->pageBufLen; off += n) {
+        n = p->pageBuf[off + 2] | ((DWORD)p->pageBuf[off + 3] << 8);
+        CopyMemory(p->pkt, p->pageBuf + off, n);
+        p->pktNeed = n;
+        if (!ProcessPacket(p)) { p->pageBufLen = 0; return FALSE; }
+    }
+    p->pageBufLen = 0;
+    return TRUE;
+}
+
 /* ------------------------------------------------------------------ port handle management */
 static LMPORT *PortRef(HANDLE h)
 {
@@ -1105,6 +1150,7 @@ static LMPORT *PortRef(HANDLE h)
 
 static void PortFree(LMPORT *p)
 {
+    if (p->pageBuf) HeapFree(GetProcessHeap(), 0, p->pageBuf);
     if (p->hTimer) CloseHandle(p->hTimer);
     if (p->hAbort) CloseHandle(p->hAbort);
     DeleteCriticalSection(&p->cs);
@@ -1127,6 +1173,9 @@ static void EndJobLocked(LMPORT *p, const char *why)
     if (p->pktHave) LOG(p, "incomplete packet discarded at end of job (%lu of %lu bytes, opcode %02x %02x)",
                         p->pktHave, p->pktHave >= 4 ? p->pktNeed : 0, p->pkt[0], p->pktHave > 1 ? p->pkt[1] : 0);
     if (p->midPage) LOG(p, "warning: job ended between a1 d0 and a2 d0 (page not closed on the printer)");
+    if (p->holding) LOG(p, "incomplete page discarded at end of job (%lu bytes held, no a2 d0)", p->pageBufLen);
+    p->holding = FALSE;
+    p->pageBufLen = 0;
     LOG(p, "%s (%s): %lu commands (%lu gate polls), %lu data packets / %lu data writes, %I64u bytes in, %I64u bytes sent, %lu WritePort calls",
         res, why, p->nCmd, p->nPoll, p->nPacket, p->nChunk, p->bytesIn, p->bytesOut, p->nWritePort);
     if (p->hCapture) { CloseHandle(p->hCapture); p->hCapture = NULL; }
@@ -1135,7 +1184,7 @@ static void EndJobLocked(LMPORT *p, const char *why)
         if (p->state == JS_ACTIVE) SetJobStatusText(p, NULL);
         /* no bidi job tracking: tell the spooler the job is finished (pjlmon does the same) */
         if (pSetJobW && !pSetJobW(p->hPrinter, p->jobId, 0, NULL, JOB_CONTROL_LAST_PAGE_EJECTED))
-            LOG2(p, "SetJob(LAST_PAGE_EJECTED) failed, error %lu", GetLastError());
+            LOG(p, "SetJob(LAST_PAGE_EJECTED) failed, error %lu", GetLastError());
         pClosePrinter(p->hPrinter);
         p->hPrinter = NULL;
     }
@@ -1313,7 +1362,7 @@ static BOOL WINAPI LmWritePort(HANDLE hPort, LPBYTE pBuffer, DWORD cbBuf, LPDWOR
             p->pktHave += take;
             off += take;
             if (p->pktHave == p->pktNeed) {
-                BOOL r = ProcessPacket(p);
+                BOOL r = FeedPacket(p);
                 p->pktHave = p->pktNeed = 0;
                 if (!r) { ok = FALSE; break; }
             }

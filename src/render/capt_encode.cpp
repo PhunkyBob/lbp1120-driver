@@ -110,11 +110,13 @@ private:
     {
         if (cnt == 0) {
             if (c1 == 1) { /* band end */
-                if (csize + bsize > 65500) OutPacket(0, 0, 0, 0, 0);
+                /* new packet when this band would push the current one past packetLimit (capt.c:
+                 * 65500); an empty packet is never flushed, so a bigger band goes alone */
+                if (csize > 4 && csize + bsize > opt.packetLimit) OutPacket(0, 0, 0, 0, 0);
                 /* A band larger than a fresh packet's room would overrun the 65536-byte packet
                  * buffer (capt.c has the same overflow). Reject it instead; valid pages never
                  * get here, so the emitted stream is unchanged. */
-                if (csize + bsize > 65500) throw Abort("Error, band too big for one packet.");
+                if (csize + bsize > MAX_PACKET_SIZE) throw Abort("Error, band too big for one packet.");
                 csize += bsize;
                 bands++;
                 memcpy(cur + cbmp, &band[0], (size_t)bsize);
@@ -294,6 +296,10 @@ bool CompressPage(const Raster &page, const EncodeOptions &opt,
     }
     if (opt.leftskip / 8 + LINE_SIZE + 4 > 1024) {
         if (err) *err = "leftskip too large";
+        return false;
+    }
+    if (opt.packetLimit < 4096 || opt.packetLimit > MAX_PACKET_SIZE) {
+        if (err) *err = "packetLimit must be within 4096..65500";
         return false;
     }
     if (page.widthBytes < 0 || page.widthBytes > MAX_SOURCE_LINE_BYTES || page.height < 0 ||

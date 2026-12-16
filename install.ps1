@@ -64,7 +64,8 @@ Get-ChildItem -LiteralPath $Stage | Get-FileHash -Algorithm SHA256 |
 
 # makecat.exe equivalent: makecat is a thin wrapper around these wintrust.dll functions, which
 # every Windows has. The catalog is built from lbp1120v3.cdf exactly as makecat would build it.
-Add-Type -TypeDefinition @'
+# A type cannot be added twice to one session: skip it when install.ps1 is run again.
+if (-not ('Lbp1120.Catalog' -as [type])) { Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -106,7 +107,7 @@ public static class Catalog {
     }
 }
 }
-'@
+'@ }
 
 try {
     # 1-2. Certificate, catalog, signatures. The public certificate goes into the machine stores
@@ -136,8 +137,10 @@ try {
                 if ($sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "Signing $f failed: $($sig.Status) $($sig.StatusMessage)" }
                 "Signed $f"
             }
-            # Keep the signed monitor in memory: step 4 checks that System32 really got this build.
-            $lmBytes = [IO.File]::ReadAllBytes((Join-Path $Stage 'lbp1120lm.dll'))
+            # Keep the signed DLLs in memory: step 3 checks that the spooler really got this
+            # plug-in, step 4 that System32 really got this monitor.
+            $lmBytes  = [IO.File]::ReadAllBytes((Join-Path $Stage 'lbp1120lm.dll'))
+            $rndBytes = [IO.File]::ReadAllBytes((Join-Path $Stage 'lbp1120rnd.dll'))
         } finally { [Environment]::CurrentDirectory = $cwd }
     } finally {
         Remove-Item -Path "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
@@ -150,18 +153,28 @@ try {
     Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue
 }
 Add-PrinterDriver -Name $DriverName
+# pnputil keeps a package already in the driver store ("already exists") when the INF is
+# unchanged, e.g. when uninstall.ps1 could not remove the previous driver: the printer would then
+# silently run the older build. Check that the spooler got the plug-in signed above.
+$sha = [Security.Cryptography.SHA256]::Create()
+$rndInstalled = Join-Path (Split-Path (Get-PrinterDriver -Name $DriverName).Path) 'lbp1120rnd.dll'
+if ([BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($rndInstalled))) -ne
+    [BitConverter]::ToString($sha.ComputeHash($rndBytes))) {
+    throw "$rndInstalled is not the new build: Windows reused an older copy of the driver package. Run uninstall.ps1 (it must report 'Removing driver' without error), then install.ps1 again."
+}
 Add-Printer -Name $PrinterName -DriverName $DriverName -PortName $PortName
 
 # 4. The spooler does not replace a monitor DLL that is already in System32 (e.g. left there,
 #    still loaded, by uninstall.ps1), so an update could silently keep running the old monitor.
-#    Compare hashes and, if they differ, write the new build with the spooler stopped.
-$sha = [Security.Cryptography.SHA256]::Create()
+#    Compare hashes and, if they differ, write the new build with the spooler stopped (and
+#    spoolsv.exe gone: Stop-Service returns before the process has released the DLL).
 $want = [BitConverter]::ToString($sha.ComputeHash($lmBytes))
 $lmDll = Join-Path $env:SystemRoot 'System32\lbp1120lm.dll'
 $have = if (Test-Path -LiteralPath $lmDll) { [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($lmDll))) }
 if ($have -ne $want) {
     "Replacing $lmDll with the new build (spooler restarted)"
     Stop-Service Spooler -Force
+    Get-Process spoolsv -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
     try { [IO.File]::WriteAllBytes($lmDll, $lmBytes) } finally { Start-Service Spooler }
     if ([BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($lmDll))) -ne $want) { throw "$lmDll does not match the new build" }
 }

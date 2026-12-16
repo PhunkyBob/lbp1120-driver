@@ -75,10 +75,13 @@ void CLbpPdev::ReadSettings(HANDLE hPrinter)
     DWORD l = ReadDword(hPrinter, REG_LEFTSKIP, 0);
     opt.topskip  = (t <= 2000) ? (int)t : 0;
     opt.leftskip = (l / 8 + capt::LINE_SIZE + 4 <= 1024) ? (int)l : 0;
+    DWORD k = ReadDword(hPrinter, REG_PACKETLIMIT, capt::DEFAULT_PACKET_LIMIT);
+    opt.packetLimit = (k >= 4096 && k <= (DWORD)capt::MAX_PACKET_SIZE) ? (int)k : capt::DEFAULT_PACKET_LIMIT;
+    opt.endMarkerInSize = ReadDword(hPrinter, REG_ENDMARKER, 1) != 0;
     polarity  = ReadDword(hPrinter, REG_POLARITY, 0);
     bandOrder = ReadDword(hPrinter, REG_BANDORDER, 0);
-    LbpTrace("settings: topskip=%d leftskip=%d polarity=%lu bandorder=%lu\n",
-             opt.topskip, opt.leftskip, polarity, bandOrder);
+    LbpTrace("settings: topskip=%d leftskip=%d packetlimit=%d endmarker=%d polarity=%lu bandorder=%lu\n",
+             opt.topskip, opt.leftskip, opt.packetLimit, opt.endMarkerInSize ? 1 : 0, polarity, bandOrder);
 }
 
 static int Luma(BYTE r, BYTE g, BYTE b) { return 30 * r + 59 * g + 11 * b; }
